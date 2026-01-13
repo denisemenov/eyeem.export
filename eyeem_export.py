@@ -14,6 +14,14 @@ GRAPHQL_URL = "https://www.eyeem.com/graphql"
 DEFAULT_TIMEOUT_SECS = 30
 ERROR_LOG_PATH = "errors.log"
 
+MAX_RETRIES = 10
+BACKOFF_INITIAL_SECS = 3.0
+BACKOFF_MAX_SECS = 300.0
+
+
+class RateLimitedError(Exception):
+    pass
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Download EyeEm photos and metadata via GraphQL API"
@@ -121,42 +129,92 @@ def request_graphql(session: requests.Session, *, operation_name: str, variables
             {"persistedQuery": {"version": 1, "sha256Hash": sha256_hash}}
         ),
     }
-    try:
-        response = session.get(GRAPHQL_URL, params=params, timeout=DEFAULT_TIMEOUT_SECS)
-    except requests.RequestException as exc:
-        msg = f"GraphQL request failed ({operation_name}): {exc}"
-        print(msg)
-        log_error(msg)
-        return None
-
-    if response.status_code != 200:
-        msg = f"GraphQL request failed ({operation_name}): status={response.status_code}"
-        print(msg)
-        log_error(msg)
-        return None
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        msg = f"GraphQL response was not JSON ({operation_name}): {exc}"
-        print(msg)
-        log_error(msg)
-        return None
-
-    if isinstance(payload, dict) and payload.get("errors"):
-        first = payload["errors"][0] if payload["errors"] else {}
-        message = first.get("message") if isinstance(first, dict) else None
-        msg = f"GraphQL returned errors ({operation_name}): {message or payload['errors']}"
-        print(msg)
-        log_error(msg)
-        if message and "PersistedQuery" in message:
-            print(
-                "Hint: persisted query hash likely changed; set "
-                f"{GET_USER_PHOTOS_PERSISTED_QUERY_HASH_ENV} / {GET_PHOTO_PERSISTED_QUERY_HASH_ENV} in your .env."
+    backoff = BACKOFF_INITIAL_SECS
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            response = session.get(
+                GRAPHQL_URL, params=params, timeout=DEFAULT_TIMEOUT_SECS
             )
-        return None
+        except requests.RequestException as exc:
+            msg = f"GraphQL request failed ({operation_name}): {exc}"
+            print(msg)
+            if attempt == MAX_RETRIES:
+                log_error(msg)
+            if attempt < MAX_RETRIES:
+                # exponential backoff with small jitter
+                time.sleep(min(backoff + (attempt * 0.1), BACKOFF_MAX_SECS))
+                backoff *= 2
+                continue
+            return None
 
-    return payload
+        if response.status_code == 429 or response.status_code >= 500:
+            msg = f"GraphQL rate-limited or server error ({operation_name}): status={response.status_code}"
+            print(msg)
+            if attempt == MAX_RETRIES:
+                log_error(msg)
+                if response.status_code == 429:
+                    raise RateLimitedError(msg)
+            retry_after = response.headers.get("Retry-After")
+            if attempt < MAX_RETRIES:
+                sleep_for = backoff
+                if retry_after:
+                    try:
+                        sleep_for = max(sleep_for, float(retry_after))
+                    except ValueError:
+                        pass
+                time.sleep(min(sleep_for + (attempt * 0.1), BACKOFF_MAX_SECS))
+                backoff *= 2
+                continue
+            return None
+
+        if response.status_code != 200:
+            msg = f"GraphQL request failed ({operation_name}): status={response.status_code}"
+            print(msg)
+            log_error(msg)
+            return None
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            msg = f"GraphQL response was not JSON ({operation_name}): {exc}"
+            print(msg)
+            if attempt == MAX_RETRIES:
+                log_error(msg)
+            if attempt < MAX_RETRIES:
+                time.sleep(min(backoff + (attempt * 0.1), BACKOFF_MAX_SECS))
+                backoff *= 2
+                continue
+            return None
+
+        if isinstance(payload, dict) and payload.get("errors"):
+            first = payload["errors"][0] if payload["errors"] else {}
+            message = first.get("message") if isinstance(first, dict) else None
+            msg = f"GraphQL returned errors ({operation_name}): {message or payload['errors']}"
+            print(msg)
+
+            if message and "PersistedQuery" in message:
+                log_error(msg)
+                print(
+                    "Hint: persisted query hash likely changed; set "
+                    f"{GET_USER_PHOTOS_PERSISTED_QUERY_HASH_ENV} / {GET_PHOTO_PERSISTED_QUERY_HASH_ENV} in your .env."
+                )
+                return None
+
+            if message and "Too many requests" in message:
+                if attempt < MAX_RETRIES:
+                    # Don't spam errors.log on retryable throttling.
+                    time.sleep(min(backoff + (attempt * 0.1), BACKOFF_MAX_SECS))
+                    backoff *= 2
+                    continue
+                log_error(msg)
+                raise RateLimitedError(msg)
+
+            log_error(msg)
+            return None
+
+        return payload
+
+    return None
 
 
 def fetch_user_photo_ids(
@@ -425,23 +483,49 @@ def download_photo(session: requests.Session, photo: Dict[str, Any], output_dir:
     url = f"https://cdn.eyeem.com/thumb/{file_id}/{width}/{height}?watermark=false"
     print(f"Downloading from URL: {url}")
 
-    try:
-        response = session.get(url, timeout=DEFAULT_TIMEOUT_SECS)
-    except requests.RequestException as exc:
-        msg = f"Failed to download {photo.get('id')}: {exc}"
+    backoff = BACKOFF_INITIAL_SECS
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            response = session.get(url, timeout=DEFAULT_TIMEOUT_SECS)
+        except requests.RequestException as exc:
+            msg = f"Failed to download {photo.get('id')}: {exc}"
+            print(msg)
+            if attempt == MAX_RETRIES:
+                log_error(msg)
+            if attempt < MAX_RETRIES:
+                time.sleep(min(backoff + (attempt * 0.1), BACKOFF_MAX_SECS))
+                backoff *= 2
+                continue
+            return
+
+        if response.status_code == 200:
+            with open(filepath, "wb") as f:
+                f.write(response.content)
+            print(f"Downloaded {filename}")
+            return
+
+        if response.status_code == 429 or response.status_code >= 500:
+            msg = f"Download rate-limited or server error for {photo.get('id')}: status {response.status_code}"
+            print(msg)
+            if attempt == MAX_RETRIES:
+                log_error(msg)
+            retry_after = response.headers.get("Retry-After")
+            if attempt < MAX_RETRIES:
+                sleep_for = backoff
+                if retry_after:
+                    try:
+                        sleep_for = max(sleep_for, float(retry_after))
+                    except ValueError:
+                        pass
+                time.sleep(min(sleep_for + (attempt * 0.1), BACKOFF_MAX_SECS))
+                backoff *= 2
+                continue
+            return
+
+        msg = f"Failed to download {photo.get('id')}, status {response.status_code}"
         print(msg)
         log_error(msg)
         return
-
-    if response.status_code == 200:
-        with open(filepath, "wb") as f:
-            f.write(response.content)
-        print(f"Downloaded {filename}")
-        return
-
-    msg = f"Failed to download {photo.get('id')}, status {response.status_code}"
-    print(msg)
-    log_error(msg)
 
 
 def main() -> None:
@@ -485,49 +569,56 @@ def main() -> None:
         log_error(msg)
         return
 
-    with requests.Session() as session:
-        if manual_ids:
-            ids = manual_ids
-            context_label = "manual list"
-            print(f"Using manual photo IDs: {len(ids)} ids provided")
-        else:
-            if not nickname:
-                msg = (
-                    "No nickname supplied. Set NICKNAME in the env file, pass --nickname, or provide --photo-ids."
+    try:
+        with requests.Session() as session:
+            if manual_ids:
+                ids = manual_ids
+                context_label = "manual list"
+                print(f"Using manual photo IDs: {len(ids)} ids provided")
+            else:
+                if not nickname:
+                    msg = (
+                        "No nickname supplied. Set NICKNAME in the env file, pass --nickname, or provide --photo-ids."
+                    )
+                    print(msg)
+                    log_error(msg)
+                    return
+                ids = fetch_user_photo_ids(
+                    session,
+                    nickname,
+                    page_limit=page_limit,
+                    max_photos=max_photos,
+                    sha256_hash=get_user_photos_hash,
                 )
+                context_label = nickname
+
+            print(f"Found {len(ids)} photo IDs for {context_label}")
+            if not ids:
+                msg = "No photo IDs found, nothing to do."
                 print(msg)
                 log_error(msg)
                 return
-            ids = fetch_user_photo_ids(
-                session,
-                nickname,
-                page_limit=page_limit,
-                max_photos=max_photos,
-                sha256_hash=get_user_photos_hash,
-            )
-            context_label = nickname
 
-        print(f"Found {len(ids)} photo IDs for {context_label}")
-        if not ids:
-            msg = "No photo IDs found, nothing to do."
-            print(msg)
-            log_error(msg)
-            return
-
-        all_metadata: List[Dict[str, Any]] = []
-        for i, photo_id in enumerate(ids):
-            print(f"Processing {i + 1}/{len(ids)}: {photo_id}")
-            data = get_photo_data(
-                session, photo_id, sha256_hash=get_photo_hash
-            )
-            if data:
-                all_metadata.append(data)
-                download_photo(session, data, output_dir)
-            else:
-                msg = f"Failed to get data for {photo_id}"
-                print(msg)
-                log_error(msg)
-            time.sleep(1)
+            all_metadata = []
+            for i, photo_id in enumerate(ids):
+                print(f"Processing {i + 1}/{len(ids)}: {photo_id}")
+                data = get_photo_data(session, photo_id, sha256_hash=get_photo_hash)
+                if data:
+                    all_metadata.append(data)
+                    download_photo(session, data, output_dir)
+                else:
+                    msg = f"Failed to get data for {photo_id}"
+                    print(msg)
+                    log_error(msg)
+                time.sleep(1)
+    except RateLimitedError as exc:
+        msg = (
+            f"Rate limited by EyeEm while calling GraphQL. {exc}. "
+            "Wait a few minutes and rerun (the script will resume and skip already-downloaded files)."
+        )
+        print(msg)
+        log_error(msg)
+        return
 
     if append_metadata:
         existing_metadata = load_metadata_file(metadata_file)

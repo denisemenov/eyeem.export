@@ -86,5 +86,6 @@ Quick DevTools steps to find the hashes:
 - If a download fails, inspect the printed URL (`https://cdn.eyeem.com/thumb/...`) and try to open it in the browser; missing permissions or hash changes surface there.
 - If the script keeps hitting the same photo, delete the file in `downloads/` and rerun with `--append-metadata` to refresh only that entry.
 - If you run with `--append-metadata`, `metadata.json` should only grow (or update existing IDs). It should not shrink unless you ran without `--append-metadata`.
+- If you see `Too many requests`, EyeEm is rate limiting you. The script retries with exponential backoff; if it still fails, wait a few minutes and rerun.
 
 ---
