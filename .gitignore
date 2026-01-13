@@ -1,0 +1,11 @@
+.venv/
+downloads/
+metadata.json
+errors.log
+*.pyc
+__pycache__/
+.env
+.env.local
+.env.*.local
+.env.*
+!.env.example
